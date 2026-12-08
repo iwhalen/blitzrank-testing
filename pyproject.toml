@@ -1,0 +1,14 @@
+[project]
+name = "blitzrank-testing"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "blitzrank @ git+https://github.com/iwhalen/BlitzRank.git",
+    "matplotlib",
+    "numpy",
+    "pandas",
+    "pyserini>=1.2.0",
+    "pytrec-eval",
+]
