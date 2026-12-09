@@ -4,7 +4,7 @@ This repo is a collection of scripts used to test my fork of Blitzrank.
 
 For the fork, see here: [https://github.com/iwhalen/BlitzRank](https://github.com/iwhalen/BlitzRank)
 
-For the blog post on this topic, see here: []().
+For the blog post on this topic, see here: []()
 
 ## Quickstart
 

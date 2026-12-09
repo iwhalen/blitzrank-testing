@@ -1,5 +1,6 @@
 """Compare saved BlitzRank runs with paired nDCG@10 and runtime tests."""
 
+import argparse
 import itertools
 import json
 from pathlib import Path
@@ -8,26 +9,26 @@ import numpy as np
 import pandas as pd
 import pytrec_eval
 
+from evaluate_decisions import PRICES_PER_MILLION
+
 OUTPUT = Path(__file__).resolve().parent / "blitzrank_outputs" / "decisions"
 CACHE = Path(__file__).resolve().parent / ".cache" / "datasets"
 LABELS = {
-    ("openrouter/liquid/d1.3-ultra", "decision_boolean"): "D1.3 Ultra (boolean)",
-    ("openrouter/liquid/d1.3-ultra", "decisions_choice"): "D1.3 Ultra (choice)",
-    ("openrouter/typesafe/jev-1.14", "decision_boolean"): "JeV 1.14 (boolean)",
-    ("openrouter/typesafe/jev-1.14", "decisions_choice"): "JeV 1.14 (choice)",
-    ("openrouter/openai/gpt-6-luna", "listwise_rank_gpt"): "GPT-6 Luna (RankGPT)",
+    ("openrouter/liquid/d1.3-ultra", "decision_boolean"): "d1.3-ultra (boolean)",
+    ("openrouter/liquid/d1.3-ultra", "decisions_choice"): "d1.3-ultra (choice)",
+    ("openrouter/typesafe/jev-1.14", "decision_boolean"): "Jev 1.14 (boolean)",
+    ("openrouter/typesafe/jev-1.14", "decisions_choice"): "Jev 1.14 (choice)",
+    ("openrouter/openai/gpt-6-luna", "listwise_rank_gpt"): "GPT-6 luna (RankGPT)",
 }
-RUNTIME_PAIRS = [
-    (LABELS[model, "decision_boolean"], LABELS[model, "decisions_choice"])
-    for model in ("openrouter/liquid/d1.3-ultra", "openrouter/typesafe/jev-1.14")
-]
 PERMUTATIONS = 200_000
 BOOTSTRAPS = 30_000
 
 
-def load_measurements():
-    summary = pd.read_csv(OUTPUT / "summary.csv")
-    datasets, runtimes = {}, {}
+def load_measurements(output):
+    summary = pd.read_csv(output / "summary.csv")
+    summary["configuration"] = [LABELS.get((model, comparer), f"{model.removeprefix('openrouter/')} ({comparer})")
+                                for model, comparer in zip(summary.model, summary.comparer)]
+    datasets, runtimes, costs = {}, {}, {}
     for dataset, runs in summary.groupby("dataset", sort=False):
         collection, split, _ = dataset.split("/")
         cache_name = f"{split}-passage" if collection == "msmarco" else f"beir-v1.0.0-{split}-test"
@@ -39,37 +40,51 @@ def load_measurements():
         }
         query_ids = [str(item["hits"][0]["qid"]) for item in data["results"]]
         evaluator = pytrec_eval.RelevanceEvaluator(qrels, {"ndcg_cut.10"})
-        scores, seconds = {}, {}
+        scores, seconds, dollars = {}, {}, {}
         for row in runs.to_dict("records"):
             model, comparer = row["model"], row["comparer"]
-            run_dir = OUTPUT / dataset / comparer / model.replace("/", "--")
+            run_dir = output / dataset / comparer / model.replace("/", "--")
             run_file, = run_dir.rglob("results.trec")
             with run_file.open() as stream:
                 per_query = evaluator.evaluate(pytrec_eval.parse_run(stream))
             values = pd.Series({qid: result["ndcg_cut_10"] for qid, result in per_query.items()})
             if set(values.index) != set(qrels) or round(values.mean(), 5) != row["NDCG@10"]:
                 raise ValueError(f"Saved rankings did not reproduce the reported score for {dataset}, {model}, {comparer}")
-            label = LABELS[model, comparer]
+            label = row["configuration"]
             scores[label] = values
             if comparer in ("decision_boolean", "decisions_choice"):
                 with run_file.with_name("tasks.jsonl").open() as stream:
-                    tasks = {task["query_idx"]: task["latency_ms"] / 1000 for task in map(json.loads, stream)}
+                    tasks = {task["query_idx"]: task for task in map(json.loads, stream)}
                 if set(tasks) != set(range(len(query_ids))):
                     raise ValueError(f"Incomplete per-query times for {dataset}, {model}, {comparer}")
-                seconds[label] = pd.Series({query_ids[idx]: duration for idx, duration in tasks.items()})
+                seconds[label] = pd.Series({query_ids[idx]: task["latency_ms"] / 1000 for idx, task in tasks.items()})
+                if model not in PRICES_PER_MILLION:
+                    continue
+                input_price, output_price = PRICES_PER_MILLION[model]
+                dollars[label] = pd.Series({
+                    query_ids[idx]: (task.get("input_tokens_total", 0) * input_price
+                                     + task.get("output_tokens_total", 0) * output_price) / 1_000_000
+                    for idx, task in tasks.items()
+                })
+                if not np.isclose(dollars[label].sum(), row["estimated_cost_usd"]):
+                    raise ValueError(f"Per-query costs did not reproduce the reported cost for {dataset}, {model}, {comparer}")
         datasets[dataset] = pd.DataFrame(scores).sort_index()
         runtimes[dataset] = pd.DataFrame(seconds).sort_index()
+        costs[dataset] = pd.DataFrame(dollars).sort_index()
     names = ["dataset", "query_id"]
-    wall_times = summary.assign(configuration=[LABELS[model, comparer] for model, comparer in zip(summary.model, summary.comparer)])
-    return (pd.concat(datasets, names=names), pd.concat(runtimes, names=names),
-            wall_times.pivot(index="dataset", columns="configuration", values="elapsed_seconds"))
+    by_comparer = summary.drop_duplicates(["model", "comparer"]).pivot(index="model", columns="comparer", values="configuration")
+    decision_pairs = [tuple(pair) for pair in by_comparer.reindex(columns=["decision_boolean", "decisions_choice"])
+                      .dropna().itertuples(index=False, name=None)]
+    return (pd.concat(datasets, names=names), pd.concat(runtimes, names=names), pd.concat(costs, names=names),
+            summary.pivot(index="dataset", columns="configuration", values="elapsed_seconds"),
+            summary.pivot(index="dataset", columns="configuration", values="estimated_cost_usd"), decision_pairs)
 
 
 def paired_tests(scores, pairs, effect):
-    """Compare configurations on matched queries for nDCG@10 or latency.
+    """Compare configurations on matched queries for nDCG@10, latency, or cost.
 
     For each pair, subtract the second configuration from the first on each
-    query. Average within datasets, then average the dataset means so each
+    query both configurations ran, skipping pairs with no shared queries. Average within datasets, then average the dataset means so each
     dataset contributes equally regardless of its query count.
 
     The 95% percentile bootstrap interval resamples paired query differences
@@ -87,7 +102,12 @@ def paired_tests(scores, pairs, effect):
     rng = np.random.default_rng(20261207)
     results = []
     for a, b in pairs:
-        groups = [part.to_numpy() for _, part in (scores[a] - scores[b]).groupby(level="dataset", sort=False)]
+        if a not in scores or b not in scores:
+            continue
+        differences = (scores[a] - scores[b]).dropna()
+        if differences.empty:
+            continue
+        groups = [part.to_numpy() for _, part in differences.groupby(level="dataset", sort=False)]
         observed = np.mean([group.mean() for group in groups])
         bootstrap = np.mean([group[rng.integers(len(group), size=(BOOTSTRAPS, len(group)))].mean(axis=1)
                              for group in groups], axis=0)
@@ -104,54 +124,66 @@ def paired_tests(scores, pairs, effect):
     return pd.DataFrame(results)
 
 
-def write_report(stem, title, results, effect, effect_label, extra=""):
+def write_report(output, stem, title, results, effect, effect_label, extra="", fmt="+.4f"):
     lines = [
         f"# {title}", "",
         f"| Configuration | Comparison | {effect_label} | 95% bootstrap CI | Raw permutation p |",
         "|---|---|---:|---:|---:|",
     ]
     for row in results.itertuples(index=False):
-        lines.append(f"| {row.configuration} | {row.comparison} | {getattr(row, effect):+.4f} | "
-                     f"[{row.ci95_low:+.4f}, {row.ci95_high:+.4f}] | {row.p_raw:.4g} |")
+        lines.append(f"| {row.configuration} | {row.comparison} | {getattr(row, effect):{fmt}} | "
+                     f"[{row.ci95_low:{fmt}}, {row.ci95_high:{fmt}}] | {row.p_raw:.4g} |")
     report = "\n".join(lines) + "\n" + extra
-    results.to_csv(OUTPUT / f"{stem}.csv", index=False)
-    (OUTPUT / f"{stem}.md").write_text(report, encoding="utf-8")
+    results.to_csv(output / f"{stem}.csv", index=False)
+    (output / f"{stem}.md").write_text(report, encoding="utf-8")
     print(report)
 
 
-def main():
-    scores, runtimes, wall_times = load_measurements()
-    scores.to_csv(OUTPUT / "per_query_ndcg10.csv")
-    runtimes.to_csv(OUTPUT / "per_query_runtime_seconds.csv")
+def main(output):
+    scores, runtimes, costs, wall_times, total_costs, decision_pairs = load_measurements(output)
+    scores.to_csv(output / "per_query_ndcg10.csv")
+    runtimes.to_csv(output / "per_query_runtime_seconds.csv")
+    costs.to_csv(output / "per_query_cost_usd.csv")
     write_report(
-        "ndcg_significance", "Paired nDCG@10 tests",
-        paired_tests(scores, itertools.combinations(LABELS.values(), 2), "delta_ndcg10"),
+        output, "ndcg_significance", "Paired nDCG@10 tests",
+        paired_tests(scores, itertools.combinations(sorted(scores.columns, key=lambda label: list(LABELS.values()).index(label)
+                                                     if label in LABELS.values() else len(LABELS)), 2), "delta_ndcg10"),
         "delta_ndcg10", "Δ nDCG@10",
     )
 
-    runtime_results = paired_tests(runtimes, RUNTIME_PAIRS, "delta_seconds_per_query")
-    wall_rows = []
-    for boolean, choice in RUNTIME_PAIRS:
-        boolean_seconds, choice_seconds = wall_times[boolean], wall_times[choice]
-        delta = boolean_seconds - choice_seconds
-        if delta.isna().any():
-            raise ValueError(f"Incomplete wall times for {boolean} or {choice}")
-        wall_rows.append({"model": boolean.split(" (")[0], "boolean_total_seconds": boolean_seconds.sum(),
-                          "choice_total_seconds": choice_seconds.sum(), "wall_time_delta_seconds": delta.sum()})
-    runtime_results = pd.concat([runtime_results, pd.DataFrame(wall_rows)], axis=1)
-    wall_report = [
-        "", "## End-to-end wall time", "",
-        "| Model | Boolean total (s) | Choice total (s) | Δ wall time (s) |",
-        "|---|---:|---:|---:|",
-    ]
-    for row in runtime_results.itertuples(index=False):
-        wall_report.append(f"| {row.model} | {row.boolean_total_seconds:.1f} | {row.choice_total_seconds:.1f} | "
-                           f"{row.wall_time_delta_seconds:+.1f} |")
-    write_report(
-        "runtime_significance", "Paired runtime tests",
-        runtime_results, "delta_seconds_per_query", "Δ seconds/query", "\n".join(wall_report) + "\n",
-    )
+    for per_query, totals, stem, title, effect, effect_label, fmt, total_name, heading, unit, suffix, total_fmt in (
+        (runtimes, wall_times, "runtime_significance", "Paired runtime tests", "delta_seconds_per_query",
+         "Δ seconds/query", "+.4f", "wall_time", "End-to-end wall time", "s", "seconds", ".1f"),
+        (costs, total_costs, "cost_significance", "Paired cost tests", "delta_usd_per_query",
+         "Δ USD/query", "+.6f", "cost", "Total estimated cost", "USD", "usd", ".4f"),
+    ):
+        results = paired_tests(per_query, decision_pairs, effect)
+        if results.empty:
+            print(f"Skipping {title.lower()}: no model has both boolean and choice results")
+            continue
+        total_rows = []
+        for boolean, choice in results[["configuration", "comparison"]].itertuples(index=False):
+            shared = totals[[boolean, choice]].dropna()
+            boolean_total, choice_total = shared[boolean], shared[choice]
+            delta = boolean_total - choice_total
+            total_rows.append({"model": boolean.split(" (")[0], f"boolean_total_{suffix}": boolean_total.sum(),
+                               f"choice_total_{suffix}": choice_total.sum(),
+                               f"{total_name}_delta_{suffix}": delta.sum()})
+        results = pd.concat([results, pd.DataFrame(total_rows)], axis=1)
+        total_report = [
+            "", f"## {heading}", "",
+            f"| Model | Boolean total ({unit}) | Choice total ({unit}) | Δ {total_name.replace('_', ' ')} ({unit}) |",
+            "|---|---:|---:|---:|",
+        ]
+        for row in total_rows:
+            model, boolean_total, choice_total, delta = row.values()
+            total_report.append(f"| {model} | {boolean_total:{total_fmt}} | {choice_total:{total_fmt}} | "
+                                f"{delta:+{total_fmt}} |")
+        write_report(output, stem, title, results, effect, effect_label, "\n".join(total_report) + "\n", fmt)
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output-dir", type=Path, nargs="?", default=OUTPUT,
+                        help="directory containing summary.csv and the saved runs")
+    main(parser.parse_args().output_dir)
