@@ -15,11 +15,11 @@ DATASETS = {
     "beir/trec-news/bm25": "TREC-News",
 }
 SERIES = [
-    ("openai/gpt-6-luna", "listwise_rank_gpt", "GPT-6 luna\nListwise RankGPT", "#8dd3c7", ""),
-    ("typesafe/jev-1.14", "choice", "Jev 1.14\nDecisions choice", "#90bafb", ""),
-    ("typesafe/jev-1.14", "boolean", "Jev 1.14\nDecisions boolean", "#90bafb", "//"),
-    ("liquid/d1.3-ultra", "choice", "d1.3-ultra\nDecisions choice", "#eab58b", ""),
-    ("liquid/d1.3-ultra", "boolean", "d1.3-ultra\nDecisions boolean", "#eab58b", "//"),
+    ("openai/gpt-6-luna", "listwise_rank_gpt", "GPT-6 luna (RankGPT)", "#8dd3c7", ""),
+    ("typesafe/jev-1.14", "choice", "Jev 1.14 (choice)", "#90bafb", ""),
+    ("typesafe/jev-1.14", "boolean", "Jev 1.14 (boolean)", "#90bafb", "//"),
+    ("liquid/d1.3-ultra", "choice", "d1.3-ultra (choice)", "#eab58b", ""),
+    ("liquid/d1.3-ultra", "boolean", "d1.3-ultra (boolean)", "#eab58b", "//"),
 ]
 CHARTS = [
     ("NDCG@10", "Ranking quality by dataset", "nDCG@10", "ndcg_by_dataset.png", 1, 0.2, "{x:.1f}", ".3f"),
